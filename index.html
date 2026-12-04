@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sun and Moon Portrait</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; height: 100dvh; touch-action: none; }
+  /* Intro sketch layer: sits over the particle canvas, never takes input. */
+  #sketch { position: fixed; inset: 0; pointer-events: none; }
+
+  /* Tap to begin: browsers only allow sound after the visitor interacts. */
+  #begin {
+    position: fixed; inset: 0; z-index: 3; border: 0; background: #000; cursor: pointer;
+    color: rgba(255,255,255,0.55); font: 300 13px/1 ui-monospace, Menlo, Consolas, monospace;
+    letter-spacing: 0.35em; text-transform: lowercase;
+    transition: opacity 1.2s ease;
+  }
+  #begin span { animation: breathe 3.2s ease-in-out infinite; }
+  #begin.gone { opacity: 0; pointer-events: none; }
+  @keyframes breathe { 50% { opacity: 0.35; } }
+
+  /* Lyrics: drawn as particles on their own layer; the text element only
+     serves screen readers. */
+  #words { position: fixed; inset: 0; z-index: 2; pointer-events: none; width: 100vw; height: 100vh; height: 100dvh; }
+  #lyric { position: fixed; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  @media (prefers-reduced-motion: reduce) { #begin span { animation: none; } }
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="Her portrait, full screen, drawn from thousands of tiny suns and crescent moons that assemble like rain and move around the cursor"></canvas>
+<canvas id="sketch" aria-hidden="true"></canvas>
+<canvas id="words" aria-hidden="true"></canvas>
+<div id="lyric" aria-live="polite"></div>
+<button id="begin" type="button"><span>tap to begin</span></button>
+<audio id="song" src="videoplayback.m4a" preload="auto"></audio>
+<script src="portrait-data.js"></script>
+<script src="lyrics.js"></script>
+<script>
+(() => {
+  'use strict';
+
+  // ---- Tuning -------------------------------------------------------------
+  // Sun / moon thresholds on the 0..1 tone (see grid()).
+  // moons: share of dark cells that carry a small crescent.
+  const SYMBOL = { moons: 0.06 };
+  const RAIN = {
+    spread: 2.6,       // seconds over which symbols start falling
+    looseShare: 0.05,  // extra symbols that fall straight through (no target)
+    looseMax: 900,
+  };
+  const CFG = {
+    wave:      0,      // idle displacement (px): 0 = the finished portrait stays still
+    waveGlow:  0.045,  // a very soft, slow breathing in brightness
+    hairSway:  0.016,  // hair-strand sway at the tips, x screen size (portraits with a hair map)
+    cursorR:   120,    // cursor influence radius (CSS px)
+    cursorPush: 9,     // how far symbols slide away from the cursor
+    rippleSpeed: 520,  // click/tap ripple speed (CSS px / s)
+    ripplePush: 9,
+  };
+  const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Optional "#t=12" freezes time (for stills / screenshots).
+  const FROZEN = parseFloat((location.hash.match(/t=([\d.]+)/) || [])[1]);
+
+  // ---- Source brightness map (from build.py) ------------------------------
+  const P = window.PORTRAIT;
+  const SRC = Uint8Array.from(atob(P.data), ch => ch.charCodeAt(0));
+  const srcAt = (x, y) => {
+    x = Math.min(P.w - 1, Math.max(0, x | 0));
+    y = Math.min(P.h - 1, Math.max(0, y | 0));
+    return SRC[y * P.w + x] / 255;
+  };
+  const clamp01 = t => Math.max(0, Math.min(1, t));
+  const smooth = t => t * t * (3 - 2 * t);
+
+  function rng(seed) {                       // Mulberry32, deterministic layout
+    return () => {
+      seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ---- WebGL setup --------------------------------------------------------
+  const canvas = document.getElementById('c');
+  const gl = canvas.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false });
+  if (!gl) { document.body.style.color = '#888'; document.body.textContent = 'WebGL is not available in this browser.'; return; }
+
+  const VERT = `
+    precision highp float;
+    attribute vec2 aPos;      // resting position (CSS px)
+    attribute vec2 aFrom;     // x where it starts falling, seconds of free fall before capture
+    attribute vec4 aData;     // size, tone, delay, seed
+    attribute vec4 aStyle;    // hair sway weight, shape (0 sun, 1 moon), sun ray strength, warm tint
+    uniform vec2  uRes;
+    uniform float uDpr, uTime, uIntro, uCell;
+    uniform float uExit;      // seconds since this portrait started falling away (<0: not)
+    uniform float uAppear;    // seconds since this portrait started materialising
+    uniform float uHairAmp;   // hair sway at the tips (CSS px)
+    uniform float uFade;      // whole-scene opacity
+    uniform vec3  uMouse;     // x, y, strength 0..1
+    uniform vec3  uRipple;    // x, y, start time
+    uniform vec4  uCfg;       // wave, waveGlow, cursorR, cursorPush
+    uniform vec2  uCfg2;      // rippleSpeed, ripplePush
+    varying float vAlpha, vShape, vPx, vRays;
+    varying vec3  vColor;
+
+    float hash(float n) { return fract(sin(n) * 43758.5453); }
+
+    void main() {
+      float size = aData.x, tone = aData.y, delay = aData.z, seed = aData.w;
+
+      // ---- Symbol rain ---------------------------------------------------
+      // Each symbol drops from above the screen with gravity, sway and drift,
+      // falls freely for a while (no destination yet), then is gradually
+      // drawn into its place in the portrait. All closed-form: no CPU physics.
+      float h1 = hash(seed * 91.3), h2 = hash(seed * 47.1 + 3.0), h3 = hash(seed * 13.7 + 7.0);
+      float h4 = hash(seed * 71.9 + 1.0), h5 = hash(seed * 29.3 + 5.0);
+      float tau = uIntro - delay;                       // time since it started falling
+      float capture = aFrom.y;                          // free-fall time before attraction
+      float dur = 1.25 + 0.55 * h5;                     // how long the pull takes
+      float tf = clamp(tau, 0.0, capture + dur);        // (keeps numbers small afterwards)
+
+      float depth = 0.7 + 0.6 * h4;                     // smaller = farther = slower
+      float v0 = (60.0 + 80.0 * h1) * depth, g = (80.0 + 70.0 * h2) * depth;
+      vec2 fall = vec2(
+        aFrom.x + (h3 - 0.5) * 46.0 * tf                          // gentle diagonal
+                + (5.0 + 12.0 * h2) * sin((1.1 + 1.3 * h1) * tf + seed * 6.28),  // sway
+        -14.0 - 80.0 * h5 + v0 * tf + 0.5 * g * tf * tf);         // gravity
+
+      float b = clamp((tau - capture) / dur, 0.0, 1.0);
+      float s = b * b * (3.0 - 2.0 * b);                // fall -> attraction, smoothly
+      // About a third of the symbols overshoot their spot a little, then settle.
+      float e = s + step(0.66, seed) * 1.6 * s * s * (1.0 - s);
+      vec2 p = b >= 1.0 ? aPos : mix(fall, aPos, e);
+
+      float rainSize = uCell * (0.4 + 0.5 * h4);
+      float rainTone = (0.22 + 0.45 * h1) * (0.6 + 0.4 * depth);
+      size = mix(rainSize, size, s);
+      tone = mix(rainTone, tone, s) * clamp(tau / 0.3, 0.0, 1.0);
+
+      // Hair: always swaying like hair in a breeze, cursor or not. Tips move
+      // most (weight grows from roots to ends), the wave travels down the hair.
+      float hw = aStyle.x * s;
+      float ph = uTime * 1.35 - aPos.y * 0.011 + aPos.x * 0.0035;
+      float sway = sin(ph) + 0.35 * sin(ph * 2.1 + 1.3);
+      p += vec2(sway, 0.18 * cos(ph * 0.9)) * hw * uHairAmp;
+      vShape = aStyle.y;
+      vRays = aStyle.z;
+
+      // Appear: the finished portrait materialises in place, each particle at
+      // its own moment, settling from a tiny offset - freshly generated.
+      float ap = smoothstep(0.0, 1.0, (uAppear - h2 * 1.0) / 0.6);
+      p += (vec2(h3, h5) - 0.5) * 7.0 * (1.0 - ap);
+      size *= 0.4 + 0.6 * ap;
+      tone *= ap;
+
+      // Dissolve: particles detach one by one (spread over ~3.5s) and fall
+      // away under gravity, drifting and swaying sideways at varied speeds;
+      // the face thins out progressively until nothing is left.
+      float te = uExit - 3.5 * h1 * step(0.0, uExit);
+      if (uExit >= 0.0 && te > 0.0) {
+        float gx = (h3 - 0.5) * (30.0 + 40.0 * h4);
+        p += vec2(gx * te + (3.0 + 9.0 * h2) * sin((1.2 + 1.5 * h5) * te + seed * 6.28),
+                  (8.0 + 22.0 * h5) * te + 0.5 * (110.0 + 140.0 * h2) * te * te);
+        tone *= (1.0 - smoothstep(1.0, 2.4, te)) * (1.0 + 0.25 * (1.0 - smoothstep(0.0, 0.3, te)));
+      }
+
+      // Idle: two slow, crossing waves - a barely-there breathing ripple.
+      float w1 = sin(aPos.x * 0.016 + aPos.y * 0.009 - uTime * 1.05);
+      float w2 = sin(aPos.y * 0.021 - aPos.x * 0.006 - uTime * 0.72 + 1.7);
+      p += vec2(w2 * 0.6, w1) * uCfg.x;
+      float glow = 1.0 + uCfg.y * (0.6 * w1 + 0.4 * w2);
+
+      // Cursor: a soft lens - symbols bulge outward with a gentle swirl,
+      // swelling slightly. Displacement is zero at the centre, so no hole.
+      vec2 d = (aPos - uMouse.xy) / uCfg.z;
+      float f = exp(-dot(d, d)) * uMouse.z;
+      vec2 swirl = vec2(-d.y, d.x) * sin(uTime * 1.3 + seed * 6.28) * 0.35;
+      p += (d * 2.3 + swirl) * f * uCfg.w;
+      size *= 1.0 + f * 0.35;
+      glow += f * 0.28;
+
+      // Click / tap ripple: a ring expanding outward and fading.
+      vec2 rd = aPos - uRipple.xy;
+      float rdist = length(rd) + 0.001;
+      float age = uTime - uRipple.z;
+      float band = exp(-pow((rdist - age * uCfg2.x) / 34.0, 2.0)) * exp(-age * 1.4) * step(0.0, age);
+      p += (rd / rdist) * band * uCfg2.y;
+      glow += band * 0.7;
+
+      gl_Position = vec4(p / uRes * 2.0 - 1.0, 0.0, 1.0) * vec4(1.0, -1.0, 1.0, 1.0);
+      gl_PointSize = size * uDpr;
+      vPx = gl_PointSize;
+      vAlpha = clamp(tone * glow, 0.0, 1.0) * uFade;
+      // Suns: white. Moons: a cool light gray (dim via opacity); aStyle.w adds
+      // a faint warm reflection on lit hair only.
+      vec3 moon = mix(vec3(0.84, 0.85, 0.88), vec3(0.92, 0.78, 0.62), aStyle.w);
+      vColor = mix(vec3(1.0), moon, step(0.5, aStyle.y));
+    }`;
+
+  // Symbols are drawn analytically per pixel (crisp at any size):
+  //   dot  - a clean round disc (the primary particle)
+  //   moon - a crescent (one disc minus an offset disc), opening up-right
+  const FRAG = `
+    precision mediump float;
+    varying float vAlpha, vShape, vPx, vRays;
+    varying vec3  vColor;
+    void main() {
+      vec2 q = (gl_PointCoord - 0.5) * 2.0;           // -1..1 across the symbol
+      float r = length(q);
+      float aa = 2.4 / max(vPx, 1.0);                  // ~1 device pixel of edge softness
+      float shape;
+      if (vShape < 0.5) {
+        shape = 1.0 - smoothstep(0.82 - aa, 0.82 + aa, r);        // round dot
+      } else {
+        float outer = 1.0 - smoothstep(0.8 - aa, 0.8 + aa, r);
+        float inner = 1.0 - smoothstep(0.66 - aa, 0.66 + aa, length(q - vec2(0.36, -0.28)));
+        shape = outer * (1.0 - inner);
+      }
+      float a = shape * vAlpha;
+      if (a < 0.004) discard;
+      gl_FragColor = vec4(vColor, a);
+    }`;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    return s;
+  }
+  const prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  const U = {};
+  for (const n of ['uRes', 'uDpr', 'uTime', 'uIntro', 'uAppear', 'uCell', 'uExit', 'uHairAmp', 'uFade', 'uMouse', 'uRipple', 'uCfg', 'uCfg2'])
+    U[n] = gl.getUniformLocation(prog, n);
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(0, 0, 0, 1);
+
+  const STRIDE = 12 * 4;
+  const bindScene = scene => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, scene.buf);
+    for (const [name, size, offset] of [['aPos', 2, 0], ['aFrom', 2, 8], ['aData', 4, 16], ['aStyle', 4, 32]]) {
+      const loc = gl.getAttribLocation(prog, name);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, STRIDE, offset);
+    }
+  };
+
+  // ---- Layout: each portrait is a "scene" of particles --------------------
+  // Scene 1: the first photo. Scene 2: the second photo, whose hair (dim
+  // moons) never stops swaying. Both are built from suns and moons.
+  const P2 = window.PORTRAIT2;
+  const decode = s => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
+  const SOURCES = [
+    // fitW: how much of a wide screen the photo spans; pitch: particle spacing scale.
+    // minK: darkest tone that still gets a particle; facemask: soft region
+    // whose symbols get a gentler tone curve (her face).
+    { P, data: SRC, fitW: 0, pitch: 1, minK: 0.02 },
+    P2 && { P: P2, data: decode(P2.data), hair: decode(P2.hair), angle: decode(P2.angle),
+            facemask: decode(P2.facemask), fitW: 0.42, pitch: 0.9, minK: 0.06 },
+    window.PORTRAIT3 && { P: window.PORTRAIT3, data: decode(window.PORTRAIT3.data), hair: decode(window.PORTRAIT3.hair),
+            angle: decode(window.PORTRAIT3.angle), facemask: decode(window.PORTRAIT3.facemask), fitW: 0.42, pitch: 0.62, minK: 0.06 },
+  ].filter(Boolean);
+  const scenes = SOURCES.map(() => ({ buf: gl.createBuffer(), count: 0, introLength: 0 }));
+  let W, H, dpr, baseCell;
+
+  function build() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    baseCell = Math.max(5, Math.min(9, Math.min(W, H) / 125));     // symbol pitch (fine, like the reference)
+    SOURCES.forEach((src, i) => buildScene(src, scenes[i], i === 0));
+  }
+
+  function buildScene(src, scene, withSketch) {
+    const Q = src.P;
+    const cell = scene.cell = baseCell * src.pitch;   // this portrait's particle spacing
+    const at = (arr, x, y) => {
+      x = Math.min(Q.w - 1, Math.max(0, x | 0));
+      y = Math.min(Q.h - 1, Math.max(0, y | 0));
+      return arr[y * Q.w + x] / 255;
+    };
+
+    // Fill the page: at least full height, and on wide screens zoom in until
+    // the photo spans most of the width. Any crop is centred on her face.
+    const ZOOM = 1.0;           // whole head and hair in view, like the reference
+    const SHIFT_X = 0.14;       // nudge right, as a fraction of screen width
+    const scale = Math.max(H / Q.h, src.fitW * W / Q.w) * ZOOM;
+    const iw = Q.w * scale, ih = Q.h * scale;
+    const place = (view, size, focus) => size > view
+      ? Math.min(0, Math.max(view - size, view / 2 - focus * size))
+      : (view - size) / 2;
+    const ix = place(W, iw, Q.face[0]) + W * SHIFT_X, iy = place(H, ih, Q.face[1]);
+
+    // Breathing room: particles fade out before reaching any screen edge, so
+    // the portrait floats in black and is never hard-clipped by the viewport.
+    // A rounded (superellipse) window, nudged right with the portrait.
+    const margin = Math.min(W, H) * 0.04;
+    const cx = W / 2 + W * SHIFT_X / 2;
+    const rx = W / 2 - W * SHIFT_X / 2 - margin, ry = H / 2 - margin;
+    const roomAt = (x, y) => {
+      const nx = Math.abs(x - cx) / rx, ny = Math.abs(y - H / 2) / ry;
+      return smooth(clamp01((1 - Math.pow(nx ** 4 + ny ** 4, 0.25)) / 0.2));
+    };
+    if (withSketch) buildSketch(ix, iy, iw, ih, roomAt);
+
+    const r = rng(42);
+    const data = [];
+    const x0 = Math.max(0, ix), x1 = Math.min(W, ix + iw);
+    let maxEnd = 0;
+
+    // Rain timing shared by every particle: starts above the screen, roughly
+    // over its target but scattered sideways; staggered start (triangular, so
+    // the rain builds, peaks, then thins), captured partway down its fall.
+    const push = (x, y, size, tone, style) => {
+      const seed = r();
+      const startX = Math.min(W, Math.max(0, x + (r() - 0.5) * W * 0.5));
+      const delay = RAIN.spread * (r() + r()) / 2;
+      const drop = 50 + y * (0.35 + 0.55 * r());
+      const capture = Math.max(0.35, (-100 + Math.sqrt(100 * 100 + 2 * 115 * drop)) / 115);
+      maxEnd = Math.max(maxEnd, delay + capture + 1.8);
+      data.push(x, y, startX, capture, size, tone, delay, seed, ...style);
+    };
+
+    // A square grid of symbols at the given pitch. Each cell becomes a sun,
+    // a moon, or nothing, decided by the photo's brightness there:
+    //   bright -> large white suns (size grows with light)
+    //   mid    -> small dimmer suns
+    //   dark   -> gray crescent moons, thinning out toward black
+    // A 4x4 ordered-dither pattern interleaves neighbouring classes so tones
+    // blend smoothly - deterministic and image-driven, never random.
+    const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+    const grid = (pitch) => {
+      const rows = Math.ceil(H / pitch);
+      for (let j = 0; j < rows; j++) {
+        const y = (j + 0.5) * pitch;
+        let i = 0;
+        for (let x = x0 + pitch / 2; x < x1; x += pitch, i++) {
+          const u = (x - ix) / iw, v = (y - iy) / ih;
+          if (v < 0 || v > 1) continue;
+          const su = u * Q.w, sv = v * Q.h;
+          // Soft fade where the photo's own edges meet the black page, plus
+          // the margin around the viewport.
+          const edge = Math.min(u, 1 - u);
+          const fade = smooth(clamp01(edge / 0.16)) * smooth(clamp01((1 - v) / 0.05)) * roomAt(x, y);
+          // Box-filter the source over this cell.
+          const du = pitch / iw * Q.w / 3, dv = pitch / ih * Q.h / 3;
+          let b = 0;
+          for (let a = -1; a <= 1; a++) for (let c = -1; c <= 1; c++) b += at(src.data, su + a * du, sv + c * dv);
+          b /= 9;
+          const d = (BAYER[(j % 4) * 4 + (i % 4)] + 0.5) / 16;      // 0..1 dither
+
+          if (src.hair && at(src.hair, su, sv) > 0.45 && fade > 0.05) {
+            // Hair: dark gray dots (plus the odd moon) that keep swaying; only
+            // the brightest hair gets a very faint warm reflection. Sway grows from the roots to the tips.
+            const sway = clamp01((v - 0.08) / 0.45) * 0.88 + 0.12;
+            const lit = clamp01(b / 0.42);
+            const warm = smooth(clamp01((lit - 0.7) / 0.3)) * 0.4;
+            if (d < 0.55 + 0.45 * lit)                                // darker hair = sparser dots
+              push(x, y, pitch * (0.4 + 0.5 * lit), (0.34 + 0.46 * lit) * fade, [sway, 0, 0, warm]);
+            if (r() < SYMBOL.moons) push(x, y, pitch * 1.3, 0.35 * fade, [sway, 1, 0, 0]);
+            continue;
+          }
+
+          // On her face (soft-blended): lifted midtones so it never goes flat gray.
+          const f = src.facemask ? at(src.facemask, su, sv) : 0;
+          const t = Math.pow(clamp01((b - 0.08) / 0.8) * fade, 1.15 - 0.35 * f);
+          // Primary particle: a round dot. Light is carried by dot size and
+          // brightness together (halftone). Dark areas thin out via the ordered
+          // dither instead of filling with a visible grid.
+          // Halftone: a dot lights (opacity x disc area) of its cell; choose the
+          // disc size so that lit share matches the tone (capped below solid
+          // white, so bright skin still reads as fine dots).
+          if (t > 0.04 && d < 0.15 + 3.0 * t) {
+            const alpha = 0.5 + 0.5 * t;
+            const sz = Math.min(1.2, Math.max(0.26, Math.sqrt(0.8 * t / (alpha * 0.528))));
+            push(x, y, pitch * sz * (0.92 + 0.16 * r()), alpha, [0, 0, 0, 0]);
+          }
+          // Secondary particle: a few small gray crescent moons, only in the
+          // dark - hair, shadows, the outer edges - never on the lit face.
+          // Kept off the face: only where the surrounding area is dark too.
+          const around = (at(src.data, su - 6, sv) + at(src.data, su + 6, sv) + at(src.data, su, sv - 6) + at(src.data, su, sv + 6)) / 4;
+          if (t < 0.15 && around < 0.32 && f < 0.2 && fade > 0.3 && r() < SYMBOL.moons) {
+            push(x, y, pitch * (1.25 + 0.5 * r()), 0.3 + 0.35 * r(), [0, 1, 0, 0]);
+          }
+
+          // Detail layer: a smaller dot between grid points (sampled right
+          // there), so fine features - eyelids, nostrils, lip lines - read.
+          const xd = x + pitch / 2, yd = y + pitch / 2;
+          const ud = (xd - ix) / iw, vd = (yd - iy) / ih;
+          if (xd < x1 && vd <= 1 && t > 0.15) {
+            const bd = at(src.data, ud * Q.w, vd * Q.h);
+            const td = Math.pow(clamp01((bd - 0.08) / 0.8) * fade, 1.15 - 0.35 * f);
+            if (td > 0.22 && td < 0.75 && r() < 0.4 + 0.6 * td) push(xd, yd, pitch * (0.14 + 0.32 * Math.sqrt(td)), 0.25 + 0.75 * td, [0, 0, 0, 0]);
+          }
+        }
+      }
+    };
+    grid(cell);
+    // A sprinkle of rain with no destination: these just fall through the
+    // frame and leave, so at first the symbols seem to have nowhere to go.
+    const loose = Math.min(RAIN.looseMax, (data.length / 12) * RAIN.looseShare) | 0;
+    for (let n = 0; n < loose; n++) {
+      const lx = r() * W;
+      data.push(lx, H + 200, lx, 1e4, cell, 0, RAIN.spread * 0.8 * r(), r(), 0, r() < 0.12 ? 1 : 0, 0, 0);
+    }
+    scene.count = data.length / 12;
+    scene.introLength = maxEnd;
+    gl.bindBuffer(gl.ARRAY_BUFFER, scene.buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  }
+
+  // ---- Intro story: three attempts at a sketch, then rain ----------------
+  // Strokes come from build.py (edges of her actual photo, long contours
+  // first). Each attempt redraws them; the first two are distorted, shaky
+  // and stop short, then break apart and fade.
+  const sk = document.getElementById('sketch');
+  const sx = sk.getContext('2d');
+  const sketch = { strokes: [], points: [], total: 0 };
+
+  const ATTEMPTS = [
+    // reach: fraction of the drawing completed; warp: how "wrong" it is.
+    { draw: 1.9, reach: 0.38, pause: 0.55, fade: 0.65, scale: 1.07, rot: -0.035, ox: -0.018, oy: 0.012, wobble: 5.0, double: 0.35, seed: 1.3 },
+    { draw: 2.1, reach: 0.66, pause: 0.6,  fade: 0.7,  scale: 0.975, rot: 0.02, ox: 0.01, oy: -0.008, wobble: 2.6, double: 0.3, seed: 4.1 },
+    { draw: 2.8, reach: 1.0,  pause: 0.8,  fade: 0,    scale: 1, rot: 0, ox: 0, oy: 0, wobble: 0.8, double: 0.14, seed: 7.7 },
+  ];
+  const BLACK = 0.7, SKETCH_OUT = 2.0;     // opening darkness; sketch dissolve
+  let t0 = BLACK;
+  for (const a of ATTEMPTS) { a.start = t0; t0 += a.draw + a.pause + a.fade; }
+  const HEARTS_AT = t0;                    // symbols begin falling when the final sketch has rested
+
+  function buildSketch(ix, iy, iw, ih, roomAt) {
+    sk.width = Math.round(W * dpr); sk.height = Math.round(H * dpr);
+    sketch.strokes = []; sketch.total = 0;
+    const pts = [];
+    const r = rng(7);
+    for (const st of P.strokes || []) {
+      let cur = [];
+      const flush = () => {
+        if (cur.length >= 6) {
+          sketch.strokes.push({ p: cur, seed: r() * 100, dir: r() * Math.PI * 2 });
+          sketch.total += cur.length / 2;
+          pts.push(...cur);
+        }
+        cur = [];
+      };
+      for (let i = 0; i < st.length; i += 2) {
+        const x = ix + st[i] / 4 / P.w * iw, y = iy + st[i + 1] / 4 / P.h * ih;
+        if (roomAt(x, y) < 0.25) { flush(); continue; }   // stay inside the frame
+        cur.push(x, y);
+      }
+      flush();
+    }
+    sketch.points = pts;
+    sketch.cx = ix + P.face[0] * iw; sketch.cy = iy + P.face[1] * ih;
+  }
+
+  // One attempt, drawn up to `count` points. `shake` = trembling (px);
+  // `brk` 0..1 = breaking apart into drifting fragments and fading.
+  function drawAttempt(a, count, shake, brk, alpha, time) {
+    const unit = Math.min(W, H);
+    const cos = Math.cos(a.rot) * a.scale, sin = Math.sin(a.rot) * a.scale;
+    const ox = a.ox * unit, oy = a.oy * unit;
+    const fadeA = alpha * Math.pow(1 - brk, 1.4);
+    if (fadeA <= 0.003) return;
+    let left = count, tip = null;
+    const pass = (strength, seedShift) => {
+      left = count;
+      sx.strokeStyle = `rgba(255,255,255,${0.78 * fadeA * strength})`;
+      for (const s of sketch.strokes) {
+        if (left <= 0) break;
+        const n = Math.min(s.p.length / 2, Math.ceil(left));
+        left -= s.p.length / 2;
+        const CHUNK = 6;                    // fragments a stroke breaks into
+        for (let c0 = 0; c0 < n - 1; c0 += CHUNK) {
+          const c1 = Math.min(n - 1, c0 + CHUNK);
+          const h = Math.sin(s.seed * 12.9 + c0 * 78.2) * 43758.5;
+          const dirA = (h - Math.floor(h)) * Math.PI * 2;
+          const bx = Math.cos(dirA) * brk * 16, by = Math.sin(dirA) * brk * 16 + brk * brk * 10;
+          sx.beginPath();
+          for (let i = c0; i <= c1; i++) {
+            let x = s.p[i * 2] - sketch.cx, y = s.p[i * 2 + 1] - sketch.cy;
+            const k = i * 0.23 + s.seed + a.seed + seedShift;
+            // Hand-drawn wobble + per-attempt warp + live tremble.
+            x += a.wobble * Math.sin(k) + shake * Math.sin(time * 37 + i * 1.7 + s.seed);
+            y += a.wobble * Math.cos(k * 0.83 + 1.1) + shake * Math.cos(time * 41 + i * 1.3 + s.seed);
+            const px = sketch.cx + x * cos - y * sin + ox + bx;
+            const py = sketch.cy + x * sin + y * cos + oy + by;
+            i === c0 ? sx.moveTo(px, py) : sx.lineTo(px, py);
+            if (strength === 1) tip = [px, py];
+          }
+          sx.stroke();
+        }
+      }
+    };
+    sx.lineCap = 'round'; sx.lineJoin = 'round';
+    sx.lineWidth = 1.05;
+    pass(1, 0);
+    sx.lineWidth = 0.8;
+    pass(a.double, 2.4);                    // a second, looser line: sketchy overlap
+    return tip;
+  }
+
+  const easeOutHesitant = x => 1 - Math.pow(1 - x, 2.3);
+  const easeInOutS = x => x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
+
+  let sketchCleared = false;
+  function drawSketch(t) {
+    if (t > HEARTS_AT + SKETCH_OUT + 0.1) {
+      if (!sketchCleared) { sx.setTransform(1, 0, 0, 1, 0, 0); sx.clearRect(0, 0, sk.width, sk.height); sketchCleared = true; }
+      return;
+    }
+    sketchCleared = false;
+    sx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sx.clearRect(0, 0, W, H);
+    ATTEMPTS.forEach((a, idx) => {
+      const local = t - a.start;
+      const final = idx === ATTEMPTS.length - 1;
+      const end = a.draw + a.pause + a.fade;
+      if (local < 0 || (!final && local > end)) return;
+      const d = clamp01(local / a.draw);
+      const prog = a.reach * (final ? easeInOutS(d) : easeOutHesitant(d));
+      // Trembles grow while it hesitates at the point of failure.
+      const inPause = local > a.draw && local < a.draw + a.pause;
+      const shake = final ? 0.15 : (inPause ? 0.9 : 0.25 + 0.5 * d * d);
+      const brk = final ? clamp01((t - HEARTS_AT) / SKETCH_OUT) * 0.5
+                        : smooth(clamp01((local - a.draw - a.pause) / a.fade));
+      const alpha = final ? 1 - smooth(clamp01((t - HEARTS_AT) / SKETCH_OUT)) : 1;
+      const tip = drawAttempt(a, prog * sketch.total, shake, brk, alpha, t);
+      // The pen tip, visible only while actually drawing.
+      if (tip && d < 1 && local > 0.05) {
+        sx.globalAlpha = 0.85;
+        sx.fillStyle = '#fff';
+        sx.beginPath(); sx.arc(tip[0], tip[1], 1.6, 0, Math.PI * 2); sx.fill();
+        sx.globalAlpha = 1;
+      }
+    });
+  }
+
+  // ---- Interaction --------------------------------------------------------
+  const mouse = { x: -9999, y: -9999, tx: -9999, ty: -9999, amt: 0, target: 0 };
+  const ripple = { x: 0, y: 0, t: -99 };
+  let clock = 0;
+
+  function point(e) {
+    const p = e.touches ? e.touches[0] : e;
+    if (mouse.target === 0 && mouse.amt < 0.01) { mouse.x = p.clientX; mouse.y = p.clientY; }
+    mouse.tx = p.clientX; mouse.ty = p.clientY; mouse.target = 1;
+  }
+  window.addEventListener('pointermove', point);
+  window.addEventListener('touchmove', point, { passive: true });
+  document.addEventListener('pointerleave', () => { mouse.target = 0; });
+  window.addEventListener('blur', () => { mouse.target = 0; });
+  window.addEventListener('touchend', () => { mouse.target = 0; });
+  window.addEventListener('pointerdown', e => {
+    if (!interactive(clock)) return;     // not mid-story
+    ripple.x = e.clientX; ripple.y = e.clientY; ripple.t = clock;
+  });
+
+  let resizeTimer;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(build, 150);   // the story keeps its place in time
+  });
+
+  // ---- Timeline -----------------------------------------------------------
+  // sketch story -> portrait 1 rains in from the top and assembles -> holds ->
+  // its particles detach and fall away -> portrait 2 -> portrait 3 -> the
+  // closing message rains in and stays. Plays once.
+  const LIFE = {
+    hold: 3.8,       // seconds a finished portrait rests, complete and interactive
+    dissolve: 6.0,   // seconds until its last particle has fallen away
+    gap: 3.0,        // the next rain starts this long after dissolving starts
+    endAfter: 2.2,   // closing message starts raining this long after the last portrait lets go
+    reducedSwap: 8,  // reduced motion: gentle crossfade between portraits
+  };
+  // Each scene's turn: its rain (introLength) + hold + gap.
+  const turn = i => scenes[i].introLength + LIFE.hold + LIFE.gap;
+  // For scene i at time t: seconds since its rain started (or null). Each
+  // portrait plays once - no loop.
+  const sceneStart = i => { let s0 = 0; for (let j = 0; j < i; j++) s0 += turn(j); return HEARTS_AT + s0; };
+  const sceneAge = (i, t) => {
+    const age = t - sceneStart(i);
+    return age >= 0 && age < scenes[i].introLength + LIFE.hold + LIFE.dissolve ? age : null;
+  };
+  // The closing message rains in once the last portrait has let go AND the
+  // song (with its last lyric) has finished, so nothing overlaps it.
+  const SONG_LEN = 45.65;
+  const endAt = () => {
+    const k = scenes.length - 1;
+    return Math.max(sceneStart(k) + scenes[k].introLength + LIFE.hold + LIFE.endAfter,
+                    HEARTS_AT + SONG_LEN + 0.3);
+  };
+  // Cursor and ripples only play while a portrait is complete and still.
+  const interactive = t => REDUCED || scenes.some((sc, i) => {
+    const a = sceneAge(i, t);
+    return a !== null && a > sc.introLength && a < sc.introLength + LIFE.hold;
+  });
+
+  // ---- Render loop --------------------------------------------------------
+  // ---- Song + lyrics ------------------------------------------------------
+  // The song starts when portrait 1 starts raining in (HEARTS_AT) and plays
+  // once. While it plays, the song is the clock, so visuals never drift.
+  const song = document.getElementById('song');
+  const lyricEl = document.getElementById('lyric');
+  const LYRICS = window.LYRICS || [];
+  let started = Number.isFinite(FROZEN), songDone = false, lyricIdx = -1;
+  const beginBtn = document.getElementById('begin');
+  if (started) beginBtn.classList.add('gone');
+  beginBtn.addEventListener('click', () => {
+    started = true;
+    beginBtn.classList.add('gone');
+    song.play().then(() => song.pause()).catch(() => {});   // unlock audio on this tap
+  });
+
+  function syncSong() {
+    const st = clock - HEARTS_AT;                  // seconds into the song
+    if (Number.isFinite(FROZEN) || songDone) return st;
+    if (st >= 0 && song.paused && !song.ended) {
+      song.currentTime = Math.min(st, song.duration || st);
+      song.play().catch(() => {});
+    }
+    if (!song.paused && song.currentTime > 0) clock = HEARTS_AT + song.currentTime;
+    if (song.ended) songDone = true;
+    return clock - HEARTS_AT;
+  }
+
+  // The current line, as plain text for screen readers (visually hidden).
+  function showLyric(st) {
+    let idx = -1;
+    if (!songDone || Number.isFinite(FROZEN))
+      for (let i = 0; i < LYRICS.length; i++) if (st >= LYRICS[i][0] && st < LYRICS[i][1]) { idx = i; break; }
+    if (idx === lyricIdx) return;
+    lyricIdx = idx;
+    lyricEl.textContent = idx < 0 ? '' : LYRICS[idx][2];
+  }
+
+  // ---- Lyrics as particles ------------------------------------------------
+  // Each line is drawn off-screen, sampled into tiny dots, and those dots rain
+  // down from above and assemble the full line just before it is sung; when
+  // the line ends they let go and fall away. Lines alternate between two rows
+  // so the next one can rain in while the previous one is still falling.
+  const wordsCv = document.getElementById('words');
+  const wctx = wordsCv.getContext('2d');
+  const WORDS = {
+    lead: 1.25,      // seconds before a line is sung that its dots start falling
+    out: 0.15,       // seconds before a line's end that it starts falling away
+    font: '600 {s}px "Segoe UI", system-ui, -apple-system, sans-serif',
+  };
+  const DOT = document.createElement('canvas');
+  (() => {
+    DOT.width = DOT.height = 32;
+    const c = DOT.getContext('2d');
+    const g = c.createRadialGradient(16, 16, 0, 16, 16, 16);
+    g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.55, 'rgba(255,255,255,1)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    c.fillStyle = g; c.beginPath(); c.arc(16, 16, 16, 0, Math.PI * 2); c.fill();
+  })();
+  const lineCache = new Map();
+  let wordsKey = '';
+
+  const END_TEXT = 'Shukriya dekhne ke liye';
+
+  // i >= 0: lyric line i. i = -1: the closing message (larger, centred).
+  function buildLine(i) {
+    const ending = i < 0;
+    const text = ending ? END_TEXT : LYRICS[i][2];
+    const wide = W >= H && !ending;
+    const fs = Math.round(ending ? Math.max(26, Math.min(64, (W >= H ? W * 0.045 : W * 0.08), H * 0.08))
+      : wide ? Math.max(20, Math.min(36, W * 0.024)) : Math.max(18, Math.min(30, W * 0.065)));
+    const font = WORDS.font.replace('{s}', fs);
+    const tc = document.createElement('canvas');
+    tc.width = Math.ceil(W); tc.height = Math.ceil(H);
+    const t = tc.getContext('2d');
+    t.font = font; t.fillStyle = '#fff'; t.textBaseline = 'middle';
+    // Wrap into the space beside the portrait (wide) or below her (tall).
+    const maxW = ending ? W * 0.86 : wide ? W * 0.3 : W - 32;
+    const rows = [];
+    for (const word of text.split(' ')) {
+      const tryRow = rows.length ? rows[rows.length - 1] + ' ' + word : word;
+      if (rows.length && t.measureText(tryRow).width <= maxW) rows[rows.length - 1] = tryRow;
+      else rows.push(word);
+    }
+    const lh = fs * 1.3, slot = (i % 2 ? 1 : -1) * (rows.length * lh * 0.5 + fs * 0.6);
+    const cy = ending ? H * 0.5 : wide ? H * 0.5 + slot : H * 0.86 + slot;
+    t.textAlign = wide ? 'left' : 'center';
+    const x0 = wide ? W * 0.06 : W / 2;
+    rows.forEach((row, k) => t.fillText(row, x0, cy + (k - (rows.length - 1) / 2) * lh));
+
+    // Sample the text into dots.
+    const step = Math.max(1.8, fs / (ending ? 12 : 10));
+    const top = Math.max(0, Math.floor(cy - rows.length * lh)), bot = Math.min(tc.height, Math.ceil(cy + rows.length * lh));
+    const img = t.getImageData(0, top, tc.width, bot - top).data;
+    const r = rng(1000 + (ending ? 999 : i));
+    const dots = [];
+    let minX = Infinity, maxX = -Infinity;
+    for (let y = top + step / 2; y < bot; y += step)
+      for (let x = step / 2; x < tc.width; x += step) {
+        const a = img[(((y - top) | 0) * tc.width + (x | 0)) * 4 + 3];
+        if (a < 110) continue;
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+        dots.push({ tx: x, ty: y, a: a / 255 });
+      }
+    for (const d of dots) {
+      d.sx = d.tx + (r() - 0.5) * 140;                    // starts above, scattered sideways
+      d.sy = -10 - r() * H * 0.3;
+      // Slight left-to-right sweep, so the line forms in reading order.
+      d.delay = (r() * 0.3 + ((d.tx - minX) / Math.max(1, maxX - minX)) * 0.25) * (ending ? 3 : 1);
+      d.fall = (0.75 + r() * 0.3) * (ending ? 1.8 : 1);
+      d.sway = (r() - 0.5) * 30;
+      d.over = r() < 0.35 ? 1.4 : 0;                      // some overshoot, then settle
+      d.exit = r() * 0.55;
+      d.g = 420 + r() * 380;
+      d.drift = (r() - 0.5) * 50;
+      d.size = step * (0.85 + 0.35 * r()) * (ending ? 1.2 : 1);
+      d.tone = Math.min(1, (0.78 + 0.22 * r()) * d.a * (ending ? 1.2 : 1));
+    }
+    return dots;
+  }
+
+  function drawWords(st, t) {
+    const key = W + 'x' + H + '@' + dpr;
+    if (key !== wordsKey) {                               // (re)size and rebuild on resize
+      wordsKey = key; lineCache.clear();
+      wordsCv.width = Math.round(W * dpr); wordsCv.height = Math.round(H * dpr);
+    }
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.clearRect(0, 0, wordsCv.width, wordsCv.height);
+    wctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const lines = [];
+    if (!songDone || Number.isFinite(FROZEN))
+      LYRICS.forEach(([s0, s1], i) => lines.push([i, s0 - WORDS.lead, s1 - WORDS.out, st]));
+    if (!REDUCED) lines.push([-1, endAt(), Infinity, t]);          // closing message stays
+    for (const [i, tin, tout, now] of lines) {
+      const st = now;
+      if (st < tin || st > tout + 1.8) { lineCache.delete(i); continue; }
+      if (!lineCache.has(i)) lineCache.set(i, buildLine(i));
+      for (const d of lineCache.get(i)) {
+        const u = clamp01((st - tin - d.delay) / d.fall);
+        if (u <= 0) continue;
+        // Rain in: accelerate down, ease into place (with a little overshoot).
+        const s = u * u * (3 - 2 * u);
+        const e = s + d.over * s * s * (1 - s);
+        let x = d.sx + (d.tx - d.sx) * e + Math.sin(u * Math.PI) * d.sway;
+        let y = d.sy + (d.ty - d.sy) * e;
+        let a = d.tone * Math.min(1, u * 3) * (u < 1 ? 0.55 + 0.45 * u : 1);
+        // Let go: fall away under gravity, drifting, fading.
+        const te = st - tout - d.exit;
+        if (te > 0) {
+          x += d.drift * te;
+          y += 20 * te + 0.5 * d.g * te * te;
+          a *= 1 - smooth(clamp01(te / 0.9));
+        }
+        if (a <= 0.01) continue;
+        wctx.globalAlpha = a;
+        wctx.drawImage(DOT, x - d.size / 2, y - d.size / 2, d.size, d.size);
+      }
+    }
+    wctx.globalAlpha = 1;
+  }
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (!started) { gl.clear(gl.COLOR_BUFFER_BIT); requestAnimationFrame(frame); return; }
+    clock = Number.isFinite(FROZEN) ? FROZEN : clock + dt;
+    const songT = syncSong();
+    showLyric(songT);
+    drawWords(songT, clock);
+    if (!REDUCED) drawSketch(clock);
+
+    // Cursor follows smoothly and eases in/out instead of snapping.
+    const ease = 1 - Math.pow(0.0015, dt);
+    mouse.x += (mouse.tx - mouse.x) * ease;
+    mouse.y += (mouse.ty - mouse.y) * ease;
+    mouse.amt += ((interactive(clock) ? mouse.target : 0) - mouse.amt) * (1 - Math.pow(0.02, dt));
+
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform2f(U.uRes, W, H);
+    gl.uniform1f(U.uDpr, dpr);
+    gl.uniform1f(U.uTime, clock);
+    gl.uniform1f(U.uHairAmp, REDUCED ? 0 : CFG.hairSway * Math.min(W, H));
+    gl.uniform3f(U.uMouse, mouse.x, mouse.y, mouse.amt);
+    gl.uniform3f(U.uRipple, ripple.x, ripple.y, ripple.t);
+    gl.uniform4f(U.uCfg, REDUCED ? 0 : CFG.wave, REDUCED ? 0 : CFG.waveGlow, CFG.cursorR, CFG.cursorPush);
+    gl.uniform2f(U.uCfg2, CFG.rippleSpeed, CFG.ripplePush);
+
+    scenes.forEach((scene, i) => {
+      let intro = 1e6, appear = 1e6, exit = -1, fade = 1;
+      if (REDUCED) {
+        // No motion: portraits simply crossfade.
+        const n = scenes.length, ph = (clock / LIFE.reducedSwap) % n;
+        fade = n < 2 ? 1 : smooth(clamp01(1 - Math.abs(((ph - i + n + 0.5) % n) - 0.5) * 2 + 0.3));
+      } else {
+        const age = sceneAge(i, clock);
+        if (age === null) return;
+        intro = age;                                     // rain falls and assembles
+        exit = age - scene.introLength - LIFE.hold;      // < 0 while still whole
+      }
+      if (fade <= 0.001) return;
+      gl.uniform1f(U.uIntro, intro);
+      gl.uniform1f(U.uAppear, appear);
+      gl.uniform1f(U.uCell, scene.cell);
+      gl.uniform1f(U.uExit, exit);
+      gl.uniform1f(U.uFade, fade);
+      bindScene(scene);
+      gl.drawArrays(gl.POINTS, 0, scene.count);
+    });
+    requestAnimationFrame(frame);
+  }
+
+  build();
+  // Screenshot helper: "#t=..&mx=..&my=.." pins a cursor position.
+  const mx = parseFloat((location.hash.match(/mx=([\d.]+)/) || [])[1]);
+  const my = parseFloat((location.hash.match(/my=([\d.]+)/) || [])[1]);
+  if (Number.isFinite(mx)) Object.assign(mouse, { x: mx, y: my, tx: mx, ty: my, amt: 1, target: 1 });
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

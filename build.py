@@ -1,0 +1,398 @@
+"""Prepare the portrait brightness map used by index.html.
+
+Trims the empty blanket above her head from source.jpg, lifts the dark,
+low-contrast photo into a full tonal range, and writes a compact grayscale
+map to portrait-data.js (plus where her face sits, so narrow screens can
+crop around it).
+
+Usage:  python build.py [source.jpg]
+"""
+import base64
+import json
+import sys
+
+import numpy as np
+from PIL import Image, ImageFilter, ImageOps
+
+SRC = sys.argv[1] if len(sys.argv) > 1 else "Photo 1.jpeg"
+
+# Crop box in source pixels (left, top, right, bottom); output keeps its aspect.
+# Head, hand on chin and shoulders; skips the photo's black letterbox bars.
+CROP = (0, 360, 560, 1060)
+OUT_W, OUT_H = 360, 450
+# Centre of her face as a fraction of the cropped image (x, y).
+FACE = (0.51, 0.36)
+# Her face (cx, cy, rx, ry) and the rest of her (head + hair ellipse, body
+# polygon incl. the arm and hand), in source px. Everything else - the
+# library behind her - is dimmed to BACKGROUND1 so she stays the subject.
+FACE1 = (285, 612, 112, 158)
+HEAD1 = (268, 600, 178, 225)
+BODY1 = [(0, 700), (120, 690), (240, 800), (420, 760), (560, 860), (560, 1060), (0, 1060)]
+BACKGROUND1 = 0.3
+
+
+def local_contrast(a, tiles=6, clip=0.012):
+    """Lightweight CLAHE-style equalisation: per-tile percentile stretch,
+    bilinearly blended so tile seams never show."""
+    h, w = a.shape
+    ys = np.linspace(0, h, tiles + 1).astype(int)
+    xs = np.linspace(0, w, tiles + 1).astype(int)
+    lo = np.zeros((tiles, tiles))
+    hi = np.zeros((tiles, tiles))
+    for i in range(tiles):
+        for j in range(tiles):
+            t = a[ys[i]:ys[i + 1], xs[j]:xs[j + 1]]
+            lo[i, j], hi[i, j] = np.quantile(t, [clip, 1 - clip])
+    # Blend tile statistics smoothly across the image.
+    lo_img = np.array(Image.fromarray(lo.astype(np.float32)).resize((w, h), Image.BILINEAR))
+    hi_img = np.array(Image.fromarray(hi.astype(np.float32)).resize((w, h), Image.BILINEAR))
+    span = np.maximum(hi_img - lo_img, 0.12)  # don't amplify flat shadow noise
+    return np.clip((a - lo_img) / span, 0, 1)
+
+
+def tone_map(img, gamma=0.85):
+    """Grayscale PIL image -> enhanced grayscale PIL image (full tonal range)."""
+    img = img.filter(ImageFilter.GaussianBlur(0.6))  # tame JPEG noise
+    a = np.asarray(img, dtype=np.float32) / 255.0
+    g = np.asarray(ImageOps.autocontrast(img, cutoff=1), dtype=np.float32) / 255.0
+    l = local_contrast(a)
+    a = 0.62 * g + 0.38 * l          # global shape + local detail
+    a = a ** gamma
+    out = Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
+    return out.filter(ImageFilter.UnsharpMask(radius=2, percent=70, threshold=2))
+
+
+def first_portrait():
+    """Photo 1: tone-mapped, library behind her dimmed, face enhanced on its own."""
+    from PIL import ImageDraw
+    rgb = Image.open(SRC).convert("RGB")
+    crop = lambda im: im.crop(CROP).resize((OUT_W, OUT_H), Image.LANCZOS)
+    gray = crop(rgb.convert("L"))
+    a = np.asarray(tone_map(gray, gamma=0.9), dtype=np.float32)
+
+    her = Image.new("L", rgb.size, 0)
+    d = ImageDraw.Draw(her)
+    hx, hy, hrx, hry = HEAD1
+    d.ellipse((hx - hrx, hy - hry, hx + hrx, hy + hry), fill=255)
+    # Inside the head outline only her face and dark hair are her; the bright
+    # wall showing around her head is background.
+    from scipy import ndimage as ndi
+    lum = np.asarray(rgb.convert("L"), dtype=np.float32) / 255.0
+    hair = ndi.binary_closing(ndi.binary_opening(lum < 0.42, iterations=2), iterations=3)
+    her = Image.fromarray(np.where(hair, np.asarray(her), 0).astype(np.uint8))
+    fx, fy, frx, fry = FACE1
+    ImageDraw.Draw(her).ellipse((fx - frx * 1.1, fy - fry * 1.05, fx + frx * 1.1, fy + fry * 1.05), fill=255)
+    ImageDraw.Draw(her).polygon(BODY1, fill=255)          # her arm and white top stay
+    keep = np.asarray(crop(her).filter(ImageFilter.GaussianBlur(2.5)), dtype=np.float32) / 255.0
+    a = a * (BACKGROUND1 + (1 - BACKGROUND1) * keep)
+
+    cx, cy, rx, ry = FACE1
+    fm = Image.new("L", rgb.size, 0)
+    ImageDraw.Draw(fm).ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=255)
+    fm = crop(fm)
+    fmask = np.asarray(fm.filter(ImageFilter.GaussianBlur(10)), dtype=np.float32) / 255.0
+    g = np.asarray(gray.filter(ImageFilter.UnsharpMask(radius=1.5, percent=110, threshold=1)),
+                   dtype=np.float32) / 255.0
+    lo, hi = np.percentile(g[np.asarray(fm) > 128], [2, 98])
+    face = np.clip((g - lo) / (hi - lo), 0, 1) ** 0.9 * 0.94 * 255
+    a = a * (1 - fmask) + face * fmask
+    return Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+
+
+def main():
+    out = first_portrait()
+    out.save("portrait-preview.png")
+
+    strokes = sketch_strokes(out)
+    second = second_portrait()
+    third = third_portrait()
+
+    b64 = base64.b64encode(out.tobytes()).decode("ascii")
+    with open("portrait-data.js", "w", encoding="utf-8") as f:
+        f.write("// Generated by build.py: grayscale brightness map (row-major, 1 byte/px)\n")
+        f.write("// and pen strokes for the intro sketch (flat x,y lists in pixels x 4).\n")
+        f.write(f'window.PORTRAIT = {{ w: {OUT_W}, h: {OUT_H}, face: [{FACE[0]}, {FACE[1]}], data: "{b64}",\n')
+        f.write("  strokes: " + json.dumps(strokes, separators=(",", ":")) + " };\n")
+        f.write("// Second portrait: brightness, soft hair mask, hair flow angle (0..255 = 0..pi), face mask.\n")
+        f.write("window.PORTRAIT2 = " + json.dumps(second, separators=(",", ":")) + ";\n")
+        f.write("window.PORTRAIT3 = " + json.dumps(third, separators=(",", ":")) + ";\n")
+    print(f"wrote portrait-data.js ({OUT_W}x{OUT_H}, {len(strokes)} strokes, "
+          f"{sum(len(s) for s in strokes) // 2} points; second {second['w']}x{second['h']}, "
+          f"third {third['w']}x{third['h']})")
+
+
+# ---- Second portrait (source2.jpg): hair that sways ------------------------
+SRC2 = "source2.jpg"
+CROP2 = (110, 0, 900, 1120)       # head to chest; trims the person at the left edge
+OUT2_W, OUT2_H = 360, 510
+FOCUS2 = (0.42, 0.45)             # where narrow screens centre their crop
+FACE2 = (412, 545, 150, 250)      # face + glasses ellipse in source px (cx, cy, rx, ry)
+# Her shoulders/top, traced by hand in source px.
+BODY2 = [(60, 900), (200, 840), (330, 830), (560, 860), (760, 860), (900, 950),
+         (900, 1600), (40, 1600)]
+BACKGROUND2 = 0.2                 # brightness kept for the wall around her
+FACE_PAD = 0.97                   # face-enhancement ellipse, relative to FACE2
+
+
+def hair_mask(rgb):
+    """Her hair: sizeable dark regions around her head, minus face, skin,
+    the lanyard (blue/orange, black cord) and the neighbour at the left edge."""
+    from scipy import ndimage as ndi
+    a = np.asarray(rgb, dtype=np.float32) / 255.0
+    lum = a.mean(2)
+    r, b = a[..., 0], a[..., 2]
+    h, w = lum.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    cx, cy, rx, ry = FACE2
+    face = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 < 1
+    lanyard = ((b - r) > 0.08) | ((r - b) > 0.3) | ((xx > 330) & (xx < 400) & (yy > 800))
+    dark = (lum < 0.47) & ~face & ~lanyard & (yy < 1120) & (xx > 170)
+    dark = ndi.binary_closing(dark, iterations=2)
+    lab, n = ndi.label(dark)
+    sizes = ndi.sum(dark, lab, range(1, n + 1))
+    hair = np.isin(lab, [i + 1 for i, s in enumerate(sizes) if s > 1200])
+    hair = ndi.binary_closing(hair, iterations=3) & ~face & ~lanyard
+    hair &= lum < 0.52                                   # wall between strands isn't hair
+    hair &= ~ndi.binary_opening(((r - b) > 0.15) & (lum > 0.36), iterations=2)   # skin
+    return ndi.binary_opening(hair, iterations=1)
+
+
+def flow_angle(gray, sigma=3.0):
+    """Direction hair strands run (structure tensor), radians in [0, pi)."""
+    from scipy import ndimage as ndi
+    g = ndi.gaussian_filter(gray, 1.2)
+    gx = ndi.sobel(g, 1); gy = ndi.sobel(g, 0)
+    jxx = ndi.gaussian_filter(gx * gx, sigma)
+    jyy = ndi.gaussian_filter(gy * gy, sigma)
+    jxy = ndi.gaussian_filter(gx * gy, sigma)
+    grad = 0.5 * np.arctan2(2 * jxy, jxx - jyy)      # dominant gradient direction
+    return (grad + np.pi / 2) % np.pi                  # strands run across it
+
+
+def second_portrait():
+    from PIL import ImageDraw
+    rgb = Image.open(SRC2).convert("RGB")
+    mask = Image.fromarray((hair_mask(rgb) * 255).astype(np.uint8))
+    crop = lambda im: im.crop(CROP2).resize((OUT2_W, OUT2_H), Image.LANCZOS)
+
+    gray = crop(rgb.convert("L"))
+    toned = tone_map(gray, gamma=0.9)
+    # Keep her as the subject and dim the white wall around her. The wall is
+    # what's bright and colourless (plus the neighbour at the left edge); her
+    # white top is rescued by the traced shoulder outline, her hair by its mask.
+    from scipy import ndimage as ndi
+    src = np.asarray(rgb, dtype=np.float32) / 255.0
+    lum, sat = src.mean(2), src.max(2) - src.min(2)
+    xx = np.arange(rgb.size[0])[None, :]
+    wall = ((lum > 0.7) & (sat < 0.09)) | (xx < 170)
+    body = Image.new("L", rgb.size, 0)
+    ImageDraw.Draw(body).polygon(BODY2, fill=255)
+    her = (~ndi.binary_opening(wall, iterations=3)) | (np.asarray(body) > 0) | (np.asarray(mask) > 0)
+    her &= xx >= 170
+    subj = Image.fromarray((ndi.binary_opening(her, iterations=4) * 255).astype(np.uint8))
+    cx, cy, rx, ry = FACE2
+    keep = np.asarray(crop(subj).filter(ImageFilter.GaussianBlur(4)), dtype=np.float32) / 255.0
+    a = np.asarray(toned, dtype=np.float32) * (BACKGROUND2 + (1 - BACKGROUND2) * keep)
+
+    # Face, handled on its own: stretch its own tonal range, lift midtones,
+    # cap highlights below white, sharpen lightly (brows, eyes, nose, lips).
+    fm = Image.new("L", rgb.size, 0)
+    ImageDraw.Draw(fm).ellipse((cx - rx * FACE_PAD, cy - ry * FACE_PAD,
+                                cx + rx * FACE_PAD, cy + ry * FACE_PAD), fill=255)
+    fm = crop(fm)
+    fmask = np.asarray(fm.filter(ImageFilter.GaussianBlur(3)), dtype=np.float32) / 255.0
+    g = np.asarray(gray.filter(ImageFilter.UnsharpMask(radius=1.5, percent=90, threshold=1)),
+                   dtype=np.float32) / 255.0
+    lo, hi = np.percentile(g[np.asarray(fm) > 128], [3, 97])
+    face = np.clip((g - lo) / (hi - lo), 0, 1) ** 0.8 * 0.93 * 255
+    a = a * (1 - fmask) + face * fmask
+    toned = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
+    toned.save("portrait2-preview.png")
+
+    enc = lambda im: base64.b64encode(np.asarray(im, dtype=np.uint8).tobytes()).decode("ascii")
+    hair = crop(mask).filter(ImageFilter.GaussianBlur(1.2))
+    ang = (flow_angle(np.asarray(gray, dtype=np.float32) / 255.0) / np.pi * 255).astype(np.uint8)
+    return {"w": OUT2_W, "h": OUT2_H, "face": list(FOCUS2), "data": enc(toned),
+            "hair": enc(hair), "angle": enc(ang), "facemask": enc(fm)}
+
+
+# ---- Third portrait (source3.jpg): long dark hair that sways ---------------
+SRC3 = "Photo 4.jpeg"
+CROP3 = (150, 330, 620, 980)      # head to chest
+OUT3_W, OUT3_H = 360, 498
+FOCUS3 = (0.5, 0.33)
+FACE3 = (380, 515, 95, 130)       # face + sunglasses ellipse in source px (cx, cy, rx, ry)
+BACKGROUND3 = 0.03                # background (wall, hills, sky): almost pure black
+# Her hair can only be inside this ellipse (keeps the dark hills out of it).
+HAIR3 = (365, 600, 230, 300)
+# Shoulders and printed top, traced by hand in source px.
+BODY3 = [(229, 709), (470, 690), (560, 860), (640, 960), (660, 1180), (206, 1180), (217, 914)]
+
+
+def third_portrait():
+    from PIL import ImageDraw
+    from scipy import ndimage as ndi
+    rgb = Image.open(SRC3).convert("RGB")
+    a = np.asarray(rgb, dtype=np.float32) / 255.0
+    lum = a.mean(2)
+    r, b = a[..., 0], a[..., 2]
+    h, w = lum.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    cx, cy, rx, ry = FACE3
+    face = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 < 1
+
+    # Hair: the big dark region framing her face (not face, not the red top).
+    shirt = (r - b) > 0.25
+    hx, hy, hrx, hry = HAIR3
+    head = ((xx - hx) / hrx) ** 2 + ((yy - hy) / hry) ** 2 < 1
+    dark = ndi.binary_closing((lum < 0.34) & ~face & ~shirt & head, iterations=2)
+    lab, n = ndi.label(dark)
+    sizes = ndi.sum(dark, lab, range(1, n + 1))
+    hair = np.isin(lab, [i + 1 for i, s in enumerate(sizes) if s > 3000])
+    hair = ndi.binary_opening(ndi.binary_closing(hair, iterations=3) & ~face & (lum < 0.42), iterations=1)
+    mask = Image.fromarray((hair * 255).astype(np.uint8))
+
+    crop = lambda im: im.crop(CROP3).resize((OUT3_W, OUT3_H), Image.LANCZOS)
+    gray = crop(rgb.convert("L"))
+    toned = tone_map(gray, gamma=0.95)
+
+    # Her = hair + face + neck/necklace; the pale wall behind is dimmed.
+    her = Image.new("L", rgb.size, 0)
+    d = ImageDraw.Draw(her)
+    d.ellipse((cx - rx, cy - ry * 1.1, cx + rx * 0.9, cy + ry), fill=255)
+    d.polygon(BODY3, fill=255)
+    her = Image.fromarray(np.maximum(np.asarray(her), np.asarray(mask)))
+    keep = np.asarray(crop(her).filter(ImageFilter.GaussianBlur(2.5)), dtype=np.float32) / 255.0
+    out = np.asarray(toned, dtype=np.float32)
+
+    # Each region gets its own tone treatment:
+    #   hair     - stays dark; only its own highlights survive (power curve)
+    #   clothing - keeps its pattern but sits below the face
+    #   face     - its own range stretch + local contrast, lifted midtones,
+    #              highlights capped below white, shadows recovered not crushed
+    #   background - almost black
+    hairf = np.asarray(crop(mask).filter(ImageFilter.GaussianBlur(2)), dtype=np.float32) / 255.0
+    out = out * (1 - hairf) + 255 * (out / 255) ** 1.25 * 0.85 * hairf
+    out = out * 0.82
+    out = out * (BACKGROUND3 + (1 - BACKGROUND3) * keep)
+
+    fm = Image.new("L", rgb.size, 0)
+    ImageDraw.Draw(fm).ellipse((cx - rx * 0.95, cy - ry * 0.95, cx + rx * 0.95, cy + ry * 0.95), fill=255)
+    fm = crop(fm)
+    # Only her actual face: never the background showing beside her cheek.
+    fmask = np.asarray(fm.filter(ImageFilter.GaussianBlur(6)), dtype=np.float32) / 255.0 * keep
+    g = np.asarray(gray.filter(ImageFilter.UnsharpMask(radius=1.5, percent=120, threshold=1)),
+                   dtype=np.float32) / 255.0
+    inside = np.asarray(fm) > 128
+    lo, hi = np.percentile(g[inside], [1, 99])
+    stretched = np.clip((g - lo) / (hi - lo), 0, 1)
+    local = local_contrast(g, tiles=8, clip=0.01)
+    fc = (0.65 * stretched + 0.35 * local) ** 0.85          # lift midtones a little
+    # S-curve: skin and highlights open up, lenses/brows/lip line stay dark.
+    fc = 1 / (1 + np.exp(-7 * (fc - 0.45)))
+    fc = (fc - fc.min()) / (fc.max() - fc.min() + 1e-6)
+    fc = 0.02 + 0.92 * fc                                   # no pure black, no pure white
+    out = out * (1 - fmask) + fc * 255 * fmask
+    toned = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8))
+    toned.save("portrait3-preview.png")
+
+    enc = lambda im: base64.b64encode(np.asarray(im, dtype=np.uint8).tobytes()).decode("ascii")
+    hairc = crop(mask).filter(ImageFilter.GaussianBlur(1.2))
+    ang = (flow_angle(np.asarray(gray, dtype=np.float32) / 255.0) / np.pi * 255).astype(np.uint8)
+    return {"w": OUT3_W, "h": OUT3_H, "face": list(FOCUS3), "data": enc(toned),
+            "hair": enc(hairc), "angle": enc(ang), "facemask": enc(fm)}
+
+
+# ---- Sketch strokes ---------------------------------------------------------
+# A small Canny-style edge pass, then the edge pixels are traced into ordered
+# polylines so the browser can "draw" them like a pen: long contours first
+# (face, hair), then the shorter features (eyes, nose, lips).
+
+NEIGH = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def sketch_strokes(img, point_budget=2600):
+    b = np.asarray(img.filter(ImageFilter.GaussianBlur(1.8)), dtype=np.float32) / 255.0
+    h, w = b.shape
+    gx = np.zeros_like(b); gy = np.zeros_like(b)
+    gx[1:-1, 1:-1] = (2 * (b[1:-1, 2:] - b[1:-1, :-2]) + (b[:-2, 2:] - b[:-2, :-2]) + (b[2:, 2:] - b[2:, :-2]))
+    gy[1:-1, 1:-1] = (2 * (b[2:, 1:-1] - b[:-2, 1:-1]) + (b[2:, :-2] - b[:-2, :-2]) + (b[2:, 2:] - b[:-2, 2:]))
+    mag = np.hypot(gx, gy)
+
+    # Non-maximum suppression along the gradient direction -> 1px-wide edges.
+    ang = (np.rad2deg(np.arctan2(gy, gx)) + 180) % 180
+    nms = np.zeros_like(mag, dtype=bool)
+    for lo, hi, (dy, dx) in [(0, 22.5, (0, 1)), (157.5, 180, (0, 1)), (22.5, 67.5, (1, 1)),
+                             (67.5, 112.5, (1, 0)), (112.5, 157.5, (1, -1))]:
+        sel = (ang >= lo) & (ang < hi)
+        fwd = np.roll(mag, (-dy, -dx), (0, 1)); back = np.roll(mag, (dy, dx), (0, 1))
+        nms |= sel & (mag >= fwd) & (mag >= back)
+    nms[:4, :] = nms[-4:, :] = False
+    nms[:, :4] = nms[:, -4:] = False
+
+    vals = mag[nms]
+    strong = nms & (mag > np.percentile(vals, 82))
+    weak = nms & (mag > np.percentile(vals, 62))     # hysteresis: traced through, never seeded
+
+    visited = np.zeros_like(weak)
+
+    def walk(y, x, path):
+        prev = None
+        while True:
+            best, best_score = None, -1e9
+            for dy, dx in NEIGH:
+                ny, nx = y + dy, x + dx
+                if 0 <= ny < h and 0 <= nx < w and weak[ny, nx] and not visited[ny, nx]:
+                    score = mag[ny, nx]
+                    if prev is not None:            # prefer carrying on straight
+                        score += 0.6 * (dy * prev[0] + dx * prev[1]) * mag.max() * 0.1
+                    if score > best_score:
+                        best, best_score = (ny, nx, dy, dx), score
+            if best is None:
+                return
+            y, x, dy, dx = best
+            visited[y, x] = True
+            path.append((x, y))
+            prev = (dy, dx)
+
+    strokes = []
+    ys, xs = np.nonzero(strong)
+    for i in np.argsort(-mag[ys, xs]):
+        y, x = ys[i], xs[i]
+        if visited[y, x]:
+            continue
+        visited[y, x] = True
+        fwd = [(x, y)]; walk(y, x, fwd)
+        back = []; walk(y, x, back)
+        path = back[::-1] + fwd
+        # Suppress pixels hugging this path so no parallel duplicate strokes.
+        for px, py in path:
+            visited[max(0, py - 1):py + 2, max(0, px - 1):px + 2] = True
+        if len(path) >= 14:
+            strokes.append(path)
+
+    # Favour strokes on her face over busy background texture (the blanket).
+    def facial(s):
+        cx = np.mean([p[0] for p in s]) / w; cy = np.mean([p[1] for p in s]) / h
+        return np.exp(-((cx - FACE[0]) / 0.36) ** 2 - ((cy - FACE[1]) / 0.4) ** 2)
+    strokes = [s for s in strokes if facial(s) > 0.24]           # only her, not the room
+
+    # Smooth (moving average) and thin out the points.
+    out = []
+    for s in sorted(strokes, key=lambda s: len(s) * (0.4 + facial(s)), reverse=True):
+        p = np.array(s, dtype=np.float32)
+        k = 5
+        if len(p) > k:
+            pad = np.pad(p, ((k // 2, k // 2), (0, 0)), mode="edge")
+            p = np.stack([np.convolve(pad[:, d], np.ones(k) / k, mode="valid") for d in (0, 1)], 1)
+        p = p[::3]
+        if len(p) < 4:
+            continue
+        out.append(p)
+        if sum(len(q) for q in out) > point_budget:
+            break
+    return [[int(round(v * 4)) for v in q.flatten()] for q in out]
+
+
+if __name__ == "__main__":
+    main()
